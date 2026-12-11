@@ -12,23 +12,36 @@ permissions:
 
 env:
   RUST_VERSION: "1.99.0"
-  NDK_VERSION: "28.2.13676358"
   ANDROID_API: "24"
   CARGO_TERM_COLOR: always
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK
-        run: sdkmanager --install "ndk;${NDK_VERSION}" > /dev/null
+      - name: Locate the Android NDK
+        shell: bash
+        run: |
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            ndk=$(ls -d "$sdk"/ndk/* 2>/dev/null | sort -V | tail -1)
+          fi
+          if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+            sdkmanager --install "ndk;28.2.13676358" > /dev/null
+            ndk="$sdk/ndk/28.2.13676358"
+          fi
+          test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" || {
+            echo "::error::no usable NDK at $ndk"
+            exit 1
+          }
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "Using NDK $ndk"
 
       - name: Install Rust
         run: |
@@ -39,8 +52,7 @@ jobs:
       - name: Build for Android arm64
         shell: bash
         run: |
-          NDK="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
-          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          TC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
           CC="$TC/bin/aarch64-linux-android${ANDROID_API}-clang"
           CXX="$TC/bin/aarch64-linux-android${ANDROID_API}-clang++"
           AR="$TC/bin/llvm-ar"
@@ -51,7 +63,7 @@ jobs:
           export CFLAGS_aarch64_linux_android="-D__ANDROID_API__=${ANDROID_API} -O2"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC"
           export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
-          export CARGO_PROFILE_RELEASE_LTO=false
+          export CARGO_PROFILE_RELEASE_LTO=thin
           export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 
           env "CC_aarch64-linux-android=$CC" \
@@ -62,8 +74,7 @@ jobs:
       - name: Verify Bionic ELF
         shell: bash
         run: |
-          NDK="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
-          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          TC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
           BIN=target/aarch64-linux-android/release/ocd
           file "$BIN"
           "$TC/bin/llvm-readelf" -l "$BIN" | grep -E 'interpreter|LOAD' | head -20
@@ -76,6 +87,7 @@ jobs:
             echo '::error::missing Android linker64 interpreter'
             exit 1
           }
+          echo "LOAD alignments:"
           "$TC/bin/llvm-readelf" -l "$BIN" | awk '/LOAD/{print $NF}' | sort -u
 
       - name: Package
@@ -88,6 +100,45 @@ jobs:
           tar -czf "dist/$name.tar.gz" -C dist "$name"
           (cd dist && sha256sum "$name.tar.gz" > SHA256SUMS)
           ls -lh dist
+
+      - name: Send binary to Telegram
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          short=${GITHUB_SHA::7}
+          bin=target/aarch64-linux-android/release/ocd
+          tgz=dist/ocd-android-arm64.tar.gz
+          sha_bin=$(sha256sum "$bin" | cut -d' ' -f1)
+          sha_tgz=$(sha256sum "$tgz" | cut -d' ' -f1)
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          send_document() {
+            curl --fail-with-body --silent --show-error --retry 3 \
+              -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
+              -F "chat_id=${TELEGRAM_CHAT_ID}" \
+              -F "document=@$1;filename=$2" \
+              -F "caption=$3"
+          }
+          if [ "$(stat -c%s "$tgz")" -le 49000000 ]; then
+            send_document "$tgz" "ocd-android-arm64-${short}.tar.gz" \
+              "ocd android arm64 ${short} (tar.gz: binary + licenses) | sha256 ${sha_tgz} | ${run_url}"
+          else
+            if ! command -v zstd >/dev/null 2>&1; then
+              sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+            fi
+            out="dist/ocd-${short}-arm64.bin.zst"
+            zstd -q --ultra -22 -T0 -c "$bin" > "$out"
+            size=$(stat -c%s "$out")
+            if [ "$size" -gt 49000000 ]; then
+              echo "::error::compressed binary is $size bytes, over the 50 MB Telegram bot limit"
+              exit 1
+            fi
+            send_document "$out" "ocd-${short}-arm64.bin.zst" \
+              "ocd android arm64 ${short} (zstd-compressed binary) | sha256 ${sha_bin} | decompress: zstd -d | ${run_url}"
+          fi
 
       - uses: actions/upload-artifact@v7
         with:
