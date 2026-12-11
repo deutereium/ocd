@@ -323,8 +323,10 @@ pub extern "C" fn parse(html: *const c_char) -> *const c_char {
     CString::new(out_md).unwrap().into_raw()
 }
 
-/// Expose the JNI interface for android below
-#[cfg(all(target_os="android", not(any())))]
+/// Expose the JNI interface for android below.
+/// Disabled for this fork: it targets the jni 0.21 API while jni 0.22 renamed it,
+/// and a native Android binary never calls these Java entry points.
+#[cfg(any())]
 #[allow(non_snake_case)]
 pub mod android {
     extern crate jni;
