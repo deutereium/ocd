@@ -49,6 +49,25 @@ jobs:
           rustup default "$RUST_VERSION"
           rustc -Vv
 
+      - name: Patch html2md for the Android target
+        shell: bash
+        run: |
+          # html2md 0.2.17 ships a JNI bridge written for jni 0.21 but declares jni 0.22,
+          # which renamed JNIEnv. The bridge is for Java callers, not this native binary,
+          # so exclude that module and keep Cargo.lock untouched.
+          cargo fetch --locked --target aarch64-linux-android
+          f=$(ls -d "$HOME"/.cargo/registry/src/*/html2md-0.2.17/src/lib.rs | head -1)
+          python3 - "$f" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          old = '#[cfg(target_os="android")]\n#[allow(non_snake_case)]'
+          new = '#[cfg(all(target_os="android", not(any())))]\n#[allow(non_snake_case)]'
+          if old not in s:
+              sys.exit("html2md cfg marker not found")
+          open(p, "w").write(s.replace(old, new, 1))
+          PY
+
       - name: Build for Android arm64
         shell: bash
         run: |
