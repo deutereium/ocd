@@ -1,0 +1,96 @@
+name: Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/android.yml"
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.99.0"
+  NDK_VERSION: "28.2.13676358"
+  ANDROID_API: "24"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK
+        run: sdkmanager --install "ndk;${NDK_VERSION}" > /dev/null
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android
+          rustup default "$RUST_VERSION"
+          rustc -Vv
+
+      - name: Build for Android arm64
+        shell: bash
+        run: |
+          NDK="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          CC="$TC/bin/aarch64-linux-android${ANDROID_API}-clang"
+          CXX="$TC/bin/aarch64-linux-android${ANDROID_API}-clang++"
+          AR="$TC/bin/llvm-ar"
+
+          export CC_aarch64_linux_android="$CC"
+          export CXX_aarch64_linux_android="$CXX"
+          export AR_aarch64_linux_android="$AR"
+          export CFLAGS_aarch64_linux_android="-D__ANDROID_API__=${ANDROID_API} -O2"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC"
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          export CARGO_PROFILE_RELEASE_LTO=false
+          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+
+          env "CC_aarch64-linux-android=$CC" \
+              "CXX_aarch64-linux-android=$CXX" \
+              "AR_aarch64-linux-android=$AR" \
+            cargo build --release --locked -p ocd --target aarch64-linux-android
+
+      - name: Verify Bionic ELF
+        shell: bash
+        run: |
+          NDK="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          BIN=target/aarch64-linux-android/release/ocd
+          file "$BIN"
+          "$TC/bin/llvm-readelf" -l "$BIN" | grep -E 'interpreter|LOAD' | head -20
+          "$TC/bin/llvm-readelf" -d "$BIN" | grep NEEDED
+          if "$TC/bin/llvm-readelf" -d "$BIN" | grep -q 'libc\.so\.6'; then
+            echo '::error::binary links glibc libc.so.6'
+            exit 1
+          fi
+          "$TC/bin/llvm-readelf" -l "$BIN" | grep -q 'interpreter: /system/bin/linker64' || {
+            echo '::error::missing Android linker64 interpreter'
+            exit 1
+          }
+          "$TC/bin/llvm-readelf" -l "$BIN" | awk '/LOAD/{print $NF}' | sort -u
+
+      - name: Package
+        shell: bash
+        run: |
+          name="ocd-android-arm64"
+          bin=target/aarch64-linux-android/release/ocd
+          mkdir -p "dist/$name"
+          cp "$bin" LICENSE LICENSE-opencode README.md "dist/$name/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+          (cd dist && sha256sum "$name.tar.gz" > SHA256SUMS)
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ocd-android-arm64
+          path: dist/*
+          retention-days: 7
